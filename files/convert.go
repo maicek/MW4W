@@ -271,6 +271,20 @@ func (js *jobs) snapshot() []job {
 	return out
 }
 
+func (js *jobs) get(id int64) (job, bool) {
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	for _, j := range js.list {
+		if j.ID == id {
+			c := *j
+			c.Out = append([]string{}, j.Out...)
+			c.Errors = append([]string{}, j.Errors...)
+			return c, true
+		}
+	}
+	return job{}, false
+}
+
 func (js *jobs) cancelJob(id int64) {
 	js.mu.Lock()
 	defer js.mu.Unlock()

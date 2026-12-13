@@ -316,7 +316,7 @@
     </div>
 
     <script type="module">
-      import { zebar, widget, preloaded, json, send, watchState, esc, hideWin } from './lib/mw4w.js';
+      import { zebar, widget, initPreload, json, send, watchState, esc, hideWin } from './lib/mw4w.js';
       import { svg, volIcon, fmt, track } from './lib/icons.js';
       import { liquidGlass } from './lib/glass.js';
 
@@ -338,12 +338,7 @@
       document.querySelector('[data-act=next]').innerHTML = svg('next', 18);
 
       // started hidden with Zebar: hide as soon as Zebar has shown the window
-      if (preloaded)
-        (async () => {
-          for (let i = 0; i < 100; i++, await new Promise(r => setTimeout(r, 50))) if (await win.isVisible()) break;
-          await hideWin(win);
-          document.documentElement.classList.remove('preload');
-        })();
+      initPreload(win);
 
       watchState(async (_, changed) => {
         if (!changed) return;

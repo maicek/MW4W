@@ -475,6 +475,7 @@ func wndProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmDestroy:
 		delete(wins, hwnd)
+		dropMsgHandler(hwnd)
 		if warm == w {
 			warm = nil
 		}

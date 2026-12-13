@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY, parent INT NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL,
   isdir INT NOT NULL, hidden INT NOT NULL, size INT NOT NULL, mtime INT NOT NULL, UNIQUE(parent, name));
 CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime);
+CREATE INDEX IF NOT EXISTS files_ext ON files(isdir, ext);
 CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(name, content='files', content_rowid='id', tokenize='trigram');
 DROP TRIGGER IF EXISTS files_ai;
 CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
@@ -161,7 +162,7 @@ func (ix *Index) start() {
 	for {
 		ix.fullScan()
 		// the watcher keeps it current between full scans; without one (not Windows) scan more often
-		if watching {
+		if watching.Load() {
 			time.Sleep(6 * time.Hour)
 		} else {
 			time.Sleep(20 * time.Minute)
@@ -472,6 +473,9 @@ func (ix *Index) apply(tx *sql.Tx, st *stmts, s dirScan) (newDirs []string, chan
 		if r.dir != e.dir || r.hidden != e.hidden || r.size != e.size || r.mtime != e.mtime {
 			st.upd.Exec(b2i(e.dir), b2i(e.hidden), e.size, e.mtime, r.id)
 			changed = true
+			if r.dir && !e.dir {
+				ix.removeTree(tx, filepath.Join(s.path, e.name))
+			}
 		}
 	}
 	for name, r := range have {
@@ -779,21 +783,26 @@ func snippet(path string, words []string) (int, string) {
 	if err != nil {
 		return 0, ""
 	}
-	for i, line := range strings.Split(string(b), "\n") {
+	text := decodeText(b)
+	for i, line := range strings.Split(text, "\n") {
 		l := strings.ToLower(line)
 		for _, w := range words {
-			if strings.Contains(l, w) {
-				line = strings.TrimSpace(line)
-				if len(line) > 200 {
-					j := strings.Index(strings.ToLower(line), w)
-					if j > 80 {
-						line = "…" + line[j-60:]
+			if j := strings.Index(l, w); j >= 0 {
+				trimmed := strings.TrimSpace(line)
+				rs := []rune(trimmed)
+				if len(rs) > 200 {
+					low := strings.ToLower(trimmed)
+					if k := strings.Index(low, w); k >= 0 {
+						rk := utf8.RuneCountInString(low[:k])
+						if rk > 80 {
+							rs = append([]rune("…"), rs[rk-60:]...)
+						}
 					}
-					if len(line) > 200 {
-						line = line[:200] + "…"
+					if len(rs) > 200 {
+						rs = append(rs[:200], '…')
 					}
 				}
-				return i + 1, strings.ToValidUTF8(line, "")
+				return i + 1, strings.ToValidUTF8(string(rs), "")
 			}
 		}
 	}

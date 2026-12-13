@@ -338,7 +338,7 @@
     </div>
 
     <script type="module">
-      import { zebar, widget, send, open, glaze as glazeCmd, openPopup as popup, showWin, settings, watchState, json, esc } from './lib/mw4w.js';
+      import { zebar, widget, send, open, b64, glaze as glazeCmd, openPopup as popup, showWin, settings, watchState, json, esc } from './lib/mw4w.js';
       import { svg, volIcon, track } from './lib/icons.js';
       import { liquidGlass, wallpaperPlace } from './lib/glass.js';
 
@@ -439,8 +439,11 @@
           cap.classList.toggle('art', !!t.cover);
           set('capTitle', esc(t.title));
           set('capCover', t.cover ? `<img src="${esc(t.cover)}" />` : svg('music', 13));
-          const tint = t.cover ? `url("${t.cover}")` : '';
-          if ($('capTint').style.backgroundImage !== tint) $('capTint').style.backgroundImage = tint;
+          const tint = t.cover ?? '';
+          if ($('capTint')._cover !== tint) {
+            $('capTint')._cover = tint;
+            $('capTint').style.backgroundImage = tint ? `url("${encodeURI(tint)}")` : '';
+          }
         }
         // this monitor's window: the focused one, or the last focused on the workspace shown here
         let f = g?.focusedContainer;
@@ -482,7 +485,7 @@
           $('bat').style.color = p < 15 && !b.isCharging ? 'var(--error)' : '';
         }
 
-        set('tray', (o.systray?.icons ?? []).map(t => `<img src="${t.iconUrl}" title="${esc(t.tooltip)}" data-tray="${esc(t.id)}" />`).join(''));
+        set('tray', (o.systray?.icons ?? []).map(t => `<img src="${esc(t.iconUrl)}" title="${esc(t.tooltip)}" data-tray="${esc(t.id)}" />`).join(''));
       }
 
       providers.onOutput(render);
@@ -563,7 +566,7 @@
           case 'power':
             return popup(el.dataset.act);
           case 'terminal':
-            return glazeCmd(`shell-exec ${s.apps.terminal}`);
+            return /\s/.test(s.apps.terminal) ? send('run', b64(`"${s.apps.terminal}"`)) : glazeCmd(`shell-exec ${s.apps.terminal}`);
           case 'mode':
             return glaze(`wm-disable-binding-mode --name ${el.dataset.mode}`);
           case 'pause':
@@ -575,7 +578,7 @@
           case 'timer':
             return open('ms-clock:');
           case 'updates':
-            return send('run', btoa('winget upgrade --all'));
+            return glazeCmd('shell-exec cmd /k winget upgrade --all');
           case 'network':
             return openQuick('network', el);
           case 'battery':

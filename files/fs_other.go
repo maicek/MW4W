@@ -15,13 +15,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const caseInsensitive = false
 
-var watching = false
+var watching atomic.Bool
 
 func isHidden(name string, fi fs.FileInfo) bool { return strings.HasPrefix(name, ".") }
 
@@ -215,3 +216,5 @@ func copyTree(src, dst string) error {
 func ansiCP() uint32 { return 0 }
 
 func ansiDecode(b []byte) string { return latin1(b) }
+
+func ownConsole(c *exec.Cmd) {}

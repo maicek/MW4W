@@ -77,7 +77,10 @@ const (
 	wmTimer   = 0x0113
 )
 
-var dropTarget *struct{ vtbl *[7]uintptr }
+var (
+	dropTarget    *struct{ vtbl *[7]uintptr }
+	dropTargetPin runtime.Pinner
+)
 
 // all of it lives on the donut's thread
 var dn struct {
@@ -100,6 +103,10 @@ var dn struct {
 	fired        bool // the gesture showed it already during this press
 	downX, downY int32
 	hiding       bool
+	mem, bmp     uintptr
+	oldBmp       uintptr
+	bits         unsafe.Pointer
+	bmpW, bmpH   int
 }
 
 func startDonut() {
@@ -126,7 +133,9 @@ func startDonut() {
 		if dn.hwnd == 0 {
 			return
 		}
-		dropTarget = newDropTarget() // kept: COM holds it, Go must not collect it
+		dropTarget = newDropTarget() // kept: COM holds it, Go must not collect or move it
+		dropTargetPin.Pin(dropTarget)
+		dropTargetPin.Pin(dropTarget.vtbl)
 		if hr, _, _ := procRegisterDragDrop.Call(dn.hwnd, uintptr(unsafe.Pointer(dropTarget))); hr != 0 {
 			return
 		}
@@ -310,10 +319,8 @@ func donutState() donutView {
 		v.working = dn.result == 0
 		v.done = dn.result
 		v.spin = dn.spin
-		for _, j := range convJobs.snapshot() {
-			if j.ID == dn.job && j.Total > 0 {
-				v.prog = float64(j.Done) / float64(j.Total)
-			}
+		if j, ok := convJobs.get(dn.job); ok && j.Total > 0 {
+			v.prog = float64(j.Done) / float64(j.Total)
 		}
 	}
 	if s := donutSlices(); dn.hover >= 0 && dn.hover < len(s) {
@@ -328,34 +335,40 @@ func donutPaint() {
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	screen, _, _ := procGetDC.Call(0)
 	defer procReleaseDC.Call(0, screen)
-	mem, _, _ := procCreateCompatibleDC.Call(screen)
-	defer procDeleteDC.Call(mem)
-	bi := struct {
-		size                  uint32
-		w, h                  int32
-		planes, bpp           uint16
-		compression, imgSize  uint32
-		xppm, yppm            int32
-		clrUsed, clrImportant uint32
-	}{size: 40, w: int32(w), h: -int32(h), planes: 1, bpp: 32}
-	var bits unsafe.Pointer
-	bmp, _, _ := procCreateDIBSection.Call(mem, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bmp == 0 {
-		return
+	if dn.mem == 0 || dn.bmpW != w || dn.bmpH != h {
+		if dn.bmp != 0 {
+			procSelectObject.Call(dn.mem, dn.oldBmp)
+			procDeleteObject.Call(dn.bmp)
+			dn.bmp = 0
+		}
+		if dn.mem == 0 {
+			dn.mem, _, _ = procCreateCompatibleDC.Call(screen)
+		}
+		bi := struct {
+			size                  uint32
+			w, h                  int32
+			planes, bpp           uint16
+			compression, imgSize  uint32
+			xppm, yppm            int32
+			clrUsed, clrImportant uint32
+		}{size: 40, w: int32(w), h: -int32(h), planes: 1, bpp: 32}
+		dn.bmp, _, _ = procCreateDIBSection.Call(dn.mem, uintptr(unsafe.Pointer(&bi)), 0, uintptr(unsafe.Pointer(&dn.bits)), 0, 0)
+		if dn.bmp == 0 {
+			return
+		}
+		dn.oldBmp, _, _ = procSelectObject.Call(dn.mem, dn.bmp)
+		dn.bmpW, dn.bmpH = w, h
 	}
-	defer procDeleteObject.Call(bmp)
-	px := unsafe.Slice((*byte)(bits), w*h*4)
+	px := unsafe.Slice((*byte)(dn.bits), w*h*4)
 	for i := 0; i < len(px); i += 4 {
 		px[i], px[i+1], px[i+2], px[i+3] = img.Pix[i+2], img.Pix[i+1], img.Pix[i], img.Pix[i+3]
 	}
-	old, _, _ := procSelectObject.Call(mem, bmp)
-	defer procSelectObject.Call(mem, old)
 	dst := struct{ x, y int32 }{dn.cx - int32(w/2), dn.cy - int32(h/2)}
 	size := struct{ w, h int32 }{int32(w), int32(h)}
 	src := struct{ x, y int32 }{}
 	blend := uint32(0) | 255<<16 | 1<<24 // AC_SRC_OVER, flags 0, alpha 255, AC_SRC_ALPHA
 	const ulwAlpha = 2
-	procUpdateLayeredWindow.Call(dn.hwnd, screen, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&size)), mem, uintptr(unsafe.Pointer(&src)), 0, uintptr(unsafe.Pointer(&blend)), ulwAlpha)
+	procUpdateLayeredWindow.Call(dn.hwnd, screen, uintptr(unsafe.Pointer(&dst)), uintptr(unsafe.Pointer(&size)), dn.mem, uintptr(unsafe.Pointer(&src)), 0, uintptr(unsafe.Pointer(&blend)), ulwAlpha)
 }
 
 // donutTick: the fade in, the spinner and progress, the result, and leaving.
@@ -390,17 +403,15 @@ func donutTick() {
 	case dpBusy:
 		dn.spin += 0.18
 		if dn.result == 0 {
-			for _, j := range convJobs.snapshot() {
-				if j.ID == dn.job && j.Ended != 0 {
-					dn.result = 1
-					if len(j.Errors) > 0 {
-						dn.result = -1
-						if len(j.Out) > 0 {
-							dn.result = 1
-						}
+			if j, ok := convJobs.get(dn.job); ok && j.Ended != 0 {
+				dn.result = 1
+				if len(j.Errors) > 0 {
+					dn.result = -1
+					if len(j.Out) > 0 {
+						dn.result = 1
 					}
-					dn.until = now.Add(900 * time.Millisecond)
 				}
+				dn.until = now.Add(900 * time.Millisecond)
 			}
 		} else if now.After(dn.until) {
 			dn.alpha -= 0.15

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -137,12 +138,21 @@ func releaseMouse(hwnd uintptr) {
 type msgHandler struct {
 	vtbl *[4]uintptr
 	hwnd uintptr
+	pin  runtime.Pinner
 }
 
 var (
 	msgVtbl     *[4]uintptr
+	msgVtblPin  runtime.Pinner
 	msgHandlers = map[uintptr]*msgHandler{} // kept alive while their windows are
 )
+
+func dropMsgHandler(hwnd uintptr) {
+	if h, ok := msgHandlers[hwnd]; ok {
+		h.pin.Unpin()
+		delete(msgHandlers, hwnd)
+	}
+}
 
 func msgHandlerFor(hwnd uintptr) *msgHandler {
 	if msgVtbl == nil {
@@ -163,8 +173,10 @@ func msgHandlerFor(hwnd uintptr) *msgHandler {
 				return 0
 			}),
 		}
+		msgVtblPin.Pin(msgVtbl)
 	}
 	h := &msgHandler{vtbl: msgVtbl, hwnd: hwnd}
+	h.pin.Pin(h)
 	msgHandlers[hwnd] = h
 	return h
 }

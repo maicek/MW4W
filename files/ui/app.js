@@ -202,6 +202,8 @@ async function refresh(quiet) {
       const d = await fetchDir(S.path);
       if (gen !== S.token || S.mode !== 'dir') return;
       S.stamp = d.stamp;
+      if (S.counts.size > 2000) S.counts.clear();
+      for (const p of S.counts.keys()) if (dirName(p) === S.path || p === S.path) S.counts.delete(p);
       setItems(rowsToItems(d), { keepScroll: true, keepSel: true });
     } catch (e) {
       if (gen !== S.token) return;
@@ -1222,9 +1224,22 @@ async function convert(paths, t) {
     return toast(e.message, { err: true });
   }
   const tt = toast(`Converting to ${t.label}…`, { spin: true, sticky: true });
+  let misses = 0;
   for (;;) {
     await new Promise((r) => setTimeout(r, 300));
-    const job = (await api('/api/jobs').catch(() => [])).find((x) => x.id === j.id);
+    let list;
+    try {
+      list = await api('/api/jobs');
+    } catch {
+      if (++misses >= 10) {
+        tt.remove();
+        toast('Lost connection while checking conversion progress', { err: true });
+        return;
+      }
+      continue;
+    }
+    misses = 0;
+    const job = list.find((x) => x.id === j.id);
     if (!job) break;
     $('span:last-child', tt).textContent = job.total > 1 ? `Converting to ${t.label}… ${job.done}/${job.total}` : `Converting to ${t.label}…`;
     if (!job.ended) continue;

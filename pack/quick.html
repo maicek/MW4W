@@ -423,10 +423,12 @@
       let holdQuick = 0;
       let holdWifi = 0;
       async function refresh() {
+        if (spec.panel === 'calendar') return;
         const [q, w] = await Promise.all([json('cache/quick.json', quick), spec.panel === 'network' ? json('cache/wifi.json', wifi) : wifi]);
-        if (Date.now() > holdQuick) quick = q ?? {};
-        if (Date.now() > holdWifi || w?.at !== wifi?.at) wifi = w;
-        render();
+        let dirty = false;
+        if (Date.now() > holdQuick && JSON.stringify(q) !== JSON.stringify(quick)) (quick = q ?? {}), (dirty = true);
+        if ((Date.now() > holdWifi || w?.at !== wifi?.at) && JSON.stringify(w) !== JSON.stringify(wifi)) (wifi = w), (dirty = true);
+        if (dirty) render();
       }
       let lastOpen = 0;
       function opened() {
@@ -437,11 +439,12 @@
         $panel.style.animation = 'none';
         void $panel.offsetWidth;
         $panel.style.animation = '';
-        send('quick');
+        if (spec.panel !== 'calendar') send('quick');
         if (spec.panel === 'network') send('wifi-scan');
         clearInterval(ticker);
         ticker = setInterval(refresh, 700);
-        refresh();
+        if (spec.panel === 'calendar') render();
+        else refresh();
         glass.layout();
       }
       addEventListener('storage', e => e.key === 'mw4w.quick' && opened());

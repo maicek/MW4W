@@ -277,15 +277,22 @@
         return d.orientation % 2 ? [h, w] : [w, h];
       };
 
+      let loading = false;
       async function load() {
-        const at = data?.at;
-        send('displays');
-        for (let i = 0; i < 40; i++) {
-          const d = await json('cache/displays.json');
-          if (d && d.at !== at) return use(d);
-          await new Promise(r => setTimeout(r, 150));
+        if (loading) return;
+        loading = true;
+        try {
+          const at = data?.at;
+          send('displays');
+          for (let i = 0; i < 40; i++) {
+            const d = await json('cache/displays.json');
+            if (d && d.at !== at) return use(d);
+            await new Promise(r => setTimeout(r, 150));
+          }
+          $('status').textContent = 'No answer from mw4w.ps1 (cache\\error.log)';
+        } finally {
+          loading = false;
         }
-        $('status').textContent = 'No answer from mw4w.ps1 (cache\\error.log)';
       }
 
       function use(d) {
@@ -299,8 +306,14 @@
       }
 
       function render() {
-        // map: fit every display into the box
         const map = $('map');
+        if (!list.length) {
+          map.innerHTML = '';
+          $('opts').innerHTML = '';
+          $('ws').innerHTML = '';
+          return;
+        }
+        // map: fit every display into the box
         const r = list.map(d => [d.x, d.y, ...size(d)]);
         const minX = Math.min(...r.map(a => a[0])), minY = Math.min(...r.map(a => a[1]));
         const maxX = Math.max(...r.map(a => a[0] + a[2])), maxY = Math.max(...r.map(a => a[1] + a[3]));

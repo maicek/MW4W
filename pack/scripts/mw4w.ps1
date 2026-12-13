@@ -19,9 +19,49 @@ $Glaze = Join-Path $env:ProgramFiles 'glzr.io\GlazeWM\cli\glazewm.exe'
 $Zebar = Join-Path $env:ProgramFiles 'glzr.io\Zebar\zebar.exe'
 New-Item -ItemType Directory -Force (Join-Path $Cache 'thumbs'), (Join-Path $Cache 'icons') | Out-Null
 
-function Write-Utf8($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
+function Write-Utf8($path, $text) {
+  $enc = New-Object Text.UTF8Encoding $false
+  $tmp = "$path.$PID.tmp"
+  [IO.File]::WriteAllText($tmp, $text, $enc)
+  try {
+    if (Test-Path -LiteralPath $path) { [IO.File]::Replace($tmp, $path, $null) }
+    else { [IO.File]::Move($tmp, $path) }
+  } catch {
+    # Fallback if another reader briefly locks Replace
+    [IO.File]::WriteAllText($path, $text, $enc)
+    Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+  }
+}
 function Read-Json($path) { if (Test-Path $path) { Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json } }
 function Save-Json($path, $obj) { Write-Utf8 $path ($obj | ConvertTo-Json -Depth 6) }
+function Get-Hash([string]$s) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s)), 0, 4) -replace '-', '').ToLower() }
+  finally { $sha.Dispose() }
+}
+function Short-Path([string]$p) {
+  if ($p -notmatch '\s' -or -not (Test-Path -LiteralPath $p)) { return $p }
+  try { (New-Object -ComObject Scripting.FileSystemObject).GetFile($p).ShortPath } catch { $p }
+}
+function With-StateLock([scriptblock]$lockAction) {
+  $lockMutex = New-Object Threading.Mutex($false, 'Local\mw4w-state')
+  $lockOwned = $false
+  try {
+    try { $lockOwned = $lockMutex.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $lockOwned = $true }
+    & $lockAction
+  } finally {
+    if ($lockOwned) { $lockMutex.ReleaseMutex() }
+    $lockMutex.Dispose()
+  }
+}
+function Update-State([scriptblock]$mutator) {
+  With-StateLock ({
+    $st = Get-State
+    & $mutator $st
+    Save-State $st
+    $st
+  }.GetNewClosure())
+}
 
 function Get-Settings {
   $s = Read-Json (Join-Path $Pack 'defaults.json')
@@ -145,8 +185,9 @@ function Update-Colors {
   $glass = Join-Path $Cache 'glass.jpg'
   if ($wp -and (Test-Path $wp)) {
     try {
-      $img = [Drawing.Image]::FromFile($wp); $gh = [int](960 * $img.Height / $img.Width); $img.Dispose()
-      [Mw4w.Native]::Thumb($wp, $glass, 960, $gh)
+      $img = [Drawing.Image]::FromFile($wp)
+      try { if ($img.Width -gt 0) { $gh = [int](960 * $img.Height / $img.Width); [Mw4w.Native]::Thumb($wp, $glass, 960, $gh) } }
+      finally { $img.Dispose() }
     } catch { }
   } elseif (Test-Path $glass) { Remove-Item $glass }
   Save-Json (Join-Path $Cache 'colors.json') $c
@@ -174,7 +215,7 @@ function Q([string]$v) { "'" + $v.Replace("'", "''") + "'" }
 function Expand-Command([string]$c, $s) {
   foreach ($a in $s.apps.PSObject.Properties) { $c = $c.Replace('{' + $a.Name + '}', [Environment]::ExpandEnvironmentVariables($a.Value)) }
   # winmask hands it to its warm mw4w.ps1 (no quotes: GlazeWM's shell-exec misparses them)
-  if ($c.StartsWith('@mw4w ')) { return 'shell-exec ' + (Join-Path $Pack 'bin\winmask.exe') + ' --mw4w ' + $c.Substring(6) }
+  if ($c.StartsWith('@mw4w ')) { return 'shell-exec ' + (Short-Path (Join-Path $Pack 'bin\winmask.exe')) + ' --mw4w ' + $c.Substring(6) }
   if ($c.StartsWith('@widget ')) { return 'shell-exec zebar start-widget-preset --pack mw4w --widget-name ' + $c.Substring(8) + ' --preset default' }
   $c
 }
@@ -229,7 +270,7 @@ general:
     - $(Q (Expand-Command '@mw4w startup' $s))
   shutdown_commands:
     - 'shell-exec --hide-window taskkill /F /IM zebar.exe'
-    - $(Q "shell-exec $(Join-Path $Pack 'bin\winmask.exe') --exit")
+    - $(Q "shell-exec $(Short-Path (Join-Path $Pack 'bin\winmask.exe')) --exit")
   config_reload_commands: []
   # winmask does focusFollowsMouse (helper\screens.go): never off a fullscreen window
   focus_follows_cursor: false
@@ -338,7 +379,7 @@ $($kbYaml -join "`n")
   $yaml
 }
 
-function Apply { Update-Glaze; $st = Get-State; Save-State $st }
+function Apply { Update-Glaze; With-StateLock { Save-State (Get-State) } }
 
 # ---------------------------------------------------------------- wallpapers
 function Get-WallpaperDir { [Environment]::ExpandEnvironmentVariables((Get-Settings).wallpaperDir) }
@@ -352,7 +393,7 @@ function Get-Wallpapers {
 function Update-Thumbs {
   Load-Native
   $list = foreach ($f in Get-Wallpapers) {
-    $id = '{0:x8}' -f ($f.FullName.ToLower().GetHashCode() -band 0x7fffffff)
+    $id = Get-Hash ($f.FullName.ToLower())
     $t = Join-Path $Cache "thumbs\$id.jpg"
     if (-not (Test-Path $t) -or (Get-Item $t).LastWriteTime -lt $f.LastWriteTime) {
       try { [Mw4w.Native]::Thumb($f.FullName, $t, 384, 216) } catch { continue }
@@ -379,21 +420,27 @@ function Set-Wallpaper([string]$which) {
   Set-ItemProperty 'HKCU:\Control Panel\Desktop' WallpaperStyle '10'  # fill
   Set-ItemProperty 'HKCU:\Control Panel\Desktop' TileWallpaper '0'
   [Mw4w.Native]::SetWallpaper($path)
-  $st.wallpaper = $path
-  Save-Json (Join-Path $Cache 'state.json') $st
+  With-StateLock {
+    $st = Get-State
+    $st.wallpaper = $path
+    Save-Json (Join-Path $Cache 'state.json') $st
+  }
   Update-Colors | Out-Null
   Apply
 }
 
 function Toggle-WallpaperAuto {
-  $st = Get-State
-  $p = if ($st.autoPid) { Get-Process -Id $st.autoPid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'powershell' }
-  if ($p) { Stop-Process -Id $p.Id -Force; $st.autoPid = $null; Save-State $st }
-  else { Start-Self 'wallpaper-loop' }
+  $start = With-StateLock {
+    $st = Get-State
+    $p = if ($st.autoPid) { Get-Process -Id $st.autoPid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'powershell' }
+    if ($p) { Stop-Process -Id $p.Id -Force; $st.autoPid = $null; Save-State $st; $false }
+    else { $true }
+  }
+  if ($start) { Start-Self 'wallpaper-loop' }
 }
 
 function Wallpaper-Loop {
-  $st = Get-State; $st.autoPid = $PID; Save-State $st
+  Update-State { param($st) $st.autoPid = $PID } | Out-Null
   while ($true) {
     Start-Sleep -Seconds ([Math]::Max(1, [int](Get-Settings).wallpaperAutoMinutes) * 60)
     try { Set-Wallpaper 'random' } catch { }
@@ -409,7 +456,7 @@ function Update-Apps {
   $apps = Get-StartApps | Where-Object { $_.Name -notmatch $skipName -and $_.AppID -notmatch $skipId } | Sort-Object Name -Unique
   $todo = @(); $out = @()
   $list = foreach ($a in $apps) {
-    $id = '{0:x8}' -f ($a.AppID.ToLower().GetHashCode() -band 0x7fffffff)
+    $id = Get-Hash ($a.AppID.ToLower())
     $icon = Join-Path $Cache "icons\$id.png"
     if (-not (Test-Path $icon)) { $todo += $a.AppID; $out += $icon }
     [pscustomobject]@{ name = $a.Name; id = $a.AppID; icon = "cache/icons/$id.png" }
@@ -475,7 +522,7 @@ function Save-Cover($thumb, [string]$key) {
   if (-not $thumb) { return $null }
   $dir = Join-Path $Cache 'media'
   New-Item -ItemType Directory -Force $dir | Out-Null
-  $name = '{0:x8}.img' -f ($key.GetHashCode() -band 0x7fffffff)
+  $name = "$(Get-Hash $key).img"
   $ras = Await-WinRt ($thumb.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
   $in = [IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($ras)
   try {
@@ -737,26 +784,26 @@ function Power([string]$a) {
 function Bar-Restart {
   Get-Process zebar -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 600
-  $st = Get-State; $st.barHidden = $false; Save-State $st
+  Update-State { param($st) $st.barHidden = $false } | Out-Null
   Start-Process $Zebar
   Update-Glaze
 }
 
 function Bar-Toggle {
-  $st = Get-State
-  $st.barHidden = -not $st.barHidden
-  Save-State $st  # the bar sees barHidden and closes itself
+  $st = Update-State { param($st) $st.barHidden = -not $st.barHidden }
   if (-not $st.barHidden) { & $Zebar start-widget-preset --pack mw4w --widget-name bar --preset default }
   Update-Glaze
 }
 
 function Set-Settings([string]$b64) {
   $patch = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json
-  $path = Join-Path $Pack 'settings.json'
-  $u = Read-Json $path
-  if (-not $u) { $u = [pscustomobject]@{} }
-  foreach ($p in $patch.PSObject.Properties) { $u | Add-Member -Force $p.Name $p.Value }
-  Save-Json $path $u
+  With-StateLock {
+    $path = Join-Path $Pack 'settings.json'
+    $u = Read-Json $path
+    if (-not $u) { $u = [pscustomobject]@{} }
+    foreach ($p in $patch.PSObject.Properties) { $u | Add-Member -Force $p.Name $p.Value }
+    Save-Json $path $u
+  }
   # the dock closes itself when off; turning it on has to start it again
   if ($patch.dock -eq $true) { & $Zebar start-widget-preset --pack mw4w --widget-name dock --preset default }
   if ($patch.showMedia -eq $true) { Start-Self 'media-loop' }
@@ -770,7 +817,7 @@ function Set-Settings([string]$b64) {
 }
 
 # winmask also hides the taskbar windows completely (--hide-taskbar) and shows them again on --exit.
-function Winmask-Cmd($s) { (Join-Path $Pack 'bin\winmask.exe') + $(if ($s.hideTaskbar) { ' --hide-taskbar' }) }
+function Winmask-Cmd($s) { (Short-Path (Join-Path $Pack 'bin\winmask.exe')) + $(if ($s.hideTaskbar) { ' --hide-taskbar' }) }
 
 function Sync-Taskbar {
   $s = Get-Settings
@@ -868,7 +915,8 @@ function Set-DisplayPlan($list) {
     $r = [Mw4w.Displays]::Stage($d.device, $w, $h, $hz, [int]$d.x - $pri.x, [int]$d.y - $pri.y, [int]$d.orientation, $d -eq $pri)
     if ($r -ne 0) { throw "display $($d.device): ChangeDisplaySettingsEx $r" }
   }
-  [Mw4w.Displays]::Commit() | Out-Null
+  $c = [Mw4w.Displays]::Commit()
+  if ($c -ne 0) { throw "display commit: ChangeDisplaySettingsEx $c" }
   $now = @([Mw4w.Displays]::List())
   foreach ($d in $list) {
     if ($d.scale -and ($now | Where-Object Device -eq $d.device).Scale -ne $d.scale) { [Mw4w.Displays]::SetScale($d.device, [int]$d.scale) | Out-Null }
@@ -908,11 +956,13 @@ function Set-Displays([string]$b64) {
   $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json
   Load-Native
   if ($null -ne $p.workspaces) {
-    $path = Join-Path $Pack 'settings.json'
-    $u = Read-Json $path
-    if (-not $u) { $u = [pscustomobject]@{} }
-    $u | Add-Member -Force monitorWorkspaces $p.workspaces
-    Save-Json $path $u
+    With-StateLock {
+      $path = Join-Path $Pack 'settings.json'
+      $u = Read-Json $path
+      if (-not $u) { $u = [pscustomobject]@{} }
+      $u | Add-Member -Force monitorWorkspaces $p.workspaces
+      Save-Json $path $u
+    }
   }
   if ($p.displays) {
     $id = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
@@ -950,7 +1000,7 @@ function Update-WinIcons {
 
 function Startup {
   Sync-Taskbar
-  $st = Get-State; $st.barHidden = $false; $st.autoPid = $null; Save-State $st
+  Update-State { param($st) $st.barHidden = $false; $st.autoPid = $null } | Out-Null
   if (-not (Test-Path (Join-Path $Pack 'colors.css')) -or -not (Test-Path (Join-Path $Cache 'glass.jpg'))) { Update-Colors | Out-Null; Update-Glaze }
   Sync-Displays
   if ((Get-Settings).showMedia) { Start-Self 'media-loop' }
@@ -977,7 +1027,7 @@ function Invoke-Mw4w([string]$Cmd, [string]$Arg) {
     'power' { Power $Arg }
     'kill-active' { if ($Arg) { Kill-Active ([long]$Arg) } else { Kill-Active } }  # arg: hwnd (default foreground)
     'empty-workspace' { Empty-Workspace }
-    'gamemode' { $st = Get-State; $st.gamemode = -not $st.gamemode; Save-State $st; Update-Glaze }
+    'gamemode' { Update-State { param($st) $st.gamemode = -not $st.gamemode } | Out-Null; Update-Glaze }
     'wm-exit' { Exit-Glaze }
     'bar-restart' { Bar-Restart }
     'bar-toggle' { Bar-Toggle }

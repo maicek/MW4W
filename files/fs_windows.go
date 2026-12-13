@@ -13,6 +13,7 @@ import (
 	"image"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -728,3 +729,6 @@ func ansiDecode(b []byte) string {
 	}
 	return latin1(b)
 }
+
+// ownConsole: console terminals (pwsh, cmd) need their own console, else they start without one and exit at once.
+func ownConsole(c *exec.Cmd) { c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x10} } // CREATE_NEW_CONSOLE

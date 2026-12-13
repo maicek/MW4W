@@ -120,31 +120,36 @@
         `cache/glass.jpg?v=${Date.now()}`,
       );
 
-      watchState((st, changed) => {
-        if (changed) return location.reload();
+      watchState(async (st, changed) => {
         // game mode / bar hidden: GlazeWM drops the bottom gap, so get out of the way
         // the transparent window still eats clicks in its 88px strip: hide the window too
-        const off = st.gamemode || st.barHidden;
+        const off = !!(st.gamemode || st.barHidden);
         dock.hidden = off;
-        off ? hideWin(widget.tauriWindow) : showWin(widget.tauriWindow);
+        if (off) await hideWin(widget.tauriWindow);
+        if (changed) return location.reload();
+        if (!off) showWin(widget.tauriWindow);
       });
 
       // Icons: cache/icons/proc-<name>.png (64px), made on demand by `mw4w.ps1 winicons`.
       // A missing icon shows the letter, asks for it once and swaps it in as soon as the png exists.
       let iconVer = 0;
+      let winiconsSentAt = 0;
       const probing = new Set();
-      const noIcons = new Set();
+      const noIcons = new Map();
       window.noIcon = img => {
         const src = img.src.split('?')[0];
         img.outerHTML = `<div class="av">${esc(img.alt[0]?.toUpperCase() ?? '?')}</div>`;
-        if (probing.has(src) || noIcons.has(src)) return;
+        if (probing.has(src) || Date.now() - (noIcons.get(src) ?? 0) < 30000) return;
         probing.add(src);
-        send('winicons');
+        if (Date.now() - winiconsSentAt > 1500) {
+          winiconsSentAt = Date.now();
+          send('winicons');
+        }
         let n = 0;
         const p = new Image();
-        p.onload = () => (probing.delete(src), iconVer++, render());
-        // ponytail: poll 300ms x 20, then the letter stays (elevated apps hide their exe path)
-        p.onerror = () => (++n < 20 ? setTimeout(() => (p.src = `${src}?t=${Date.now()}`), 300) : (probing.delete(src), noIcons.add(src)));
+        p.onload = () => (probing.delete(src), noIcons.delete(src), iconVer++, render());
+        // ponytail: poll 300ms x 20, then cool down 30s (elevated apps hide their exe path)
+        p.onerror = () => (++n < 20 ? setTimeout(() => (p.src = `${src}?t=${Date.now()}`), 300) : (probing.delete(src), noIcons.set(src, Date.now())));
         p.src = `${src}?t=${Date.now()}`;
       };
 

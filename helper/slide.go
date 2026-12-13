@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -277,12 +278,13 @@ func slideProc(h, msg, wp, lp uintptr) uintptr {
 		return 0
 	case 0x007E: // WM_DISPLAYCHANGE: a monitor came or went, or a game switched modes
 		wake(displayWake)            // screens.go puts the workspaces back
+		clearBgCache()
 		setTimer.Call(h, 1, 3000, 0) // restarted by every change: sync once it settles
 		return 0
 	case 0x0113: // WM_TIMER
 		if wp == 1 {
 			killTimer.Call(h, 1)
-			bgWall = ""     // the wallpaper moved with the monitors
+			clearBgCache() // the wallpaper moved with the monitors
 			if toWorker("display-sync") == 0 {
 				mw4wArgs("display-sync").Start()
 			}
@@ -293,7 +295,13 @@ func slideProc(h, msg, wp, lp uintptr) uintptr {
 		line := syscall.UTF16ToString(unsafe.Slice(cd.ptr, cd.size/2))
 		// "slide <base64 of GlazeWM commands, one a line>": a dock/launcher click, slid like the keybinds
 		if b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(line, "slide ")); strings.HasPrefix(line, "slide ") && err == nil {
-			clicked = strings.Split(string(b), "\n")
+			var cmds []string
+			for _, c := range strings.Split(string(b), "\n") {
+				if c = strings.TrimSpace(c); c != "" {
+					cmds = append(cmds, c)
+				}
+			}
+			clicked = cmds
 			postMessage.Call(h, wmApp+2, 0, 0) // posted: the sender needn't wait out the slide
 			return 1
 		}
@@ -303,16 +311,29 @@ func slideProc(h, msg, wp, lp uintptr) uintptr {
 	return r
 }
 
+var animSetting struct {
+	read atomic.Int64
+	on   atomic.Int64
+}
+
 func animationsOn() bool {
-	var s, d struct{ Animations *bool }
-	var st struct{ Gamemode *bool }
-	readJSON("defaults.json", &d)
-	readJSON("settings.json", &s)
-	readJSON(filepath.Join("cache", "state.json"), &st)
-	if s.Animations == nil {
-		s.Animations = d.Animations
+	if now := time.Now().Unix(); now-animSetting.read.Load() >= 2 {
+		var s, d struct{ Animations *bool }
+		var st struct{ Gamemode *bool }
+		readJSON("defaults.json", &d)
+		readJSON("settings.json", &s)
+		readJSON(filepath.Join("cache", "state.json"), &st)
+		if s.Animations == nil {
+			s.Animations = d.Animations
+		}
+		var on int64
+		if s.Animations != nil && *s.Animations && (st.Gamemode == nil || !*st.Gamemode) {
+			on = 1
+		}
+		animSetting.on.Store(on)
+		animSetting.read.Store(now)
 	}
-	return s.Animations != nil && *s.Animations && (st.Gamemode == nil || !*st.Gamemode)
+	return animSetting.on.Load() == 1
 }
 
 // wsInfo is a workspace from GlazeWM's "query monitors", with its monitor's rect.
@@ -459,7 +480,7 @@ func slide(cmds []string) {
 		dwmFlush.Call() // one frame per vblank
 		var m [48]byte
 		// t == 1, or the next switch is already waiting: like Hyprland, never queue slides behind each other
-		if r, _, _ := peekMessage.Call(uintptr(unsafe.Pointer(&m[0])), slideWin, wmApp, wmApp, 0); t == 1 || r != 0 {
+		if r, _, _ := peekMessage.Call(uintptr(unsafe.Pointer(&m[0])), slideWin, wmApp, wmApp+2, 0); t == 1 || r != 0 {
 			return
 		}
 	}
@@ -636,6 +657,15 @@ func ease(t float64) float64 {
 	return 1 - math.Pow(1-t, 5)
 }
 
+func clearBgCache() {
+	for k, c := range bgCache {
+		deleteDC.Call(c[0])
+		deleteObject.Call(c[1])
+		delete(bgCache, k)
+	}
+	bgWall = ""
+}
+
 // background is the wallpaper behind the overlay, cached per monitor rect until the wallpaper changes.
 func background(ov rect, scr uintptr) uintptr {
 	var wp [260]uint16
@@ -645,11 +675,7 @@ func background(ov rect, scr uintptr) uintptr {
 		wall += fi.ModTime().String()
 	}
 	if wall != bgWall {
-		for k, c := range bgCache {
-			deleteDC.Call(c[0])
-			deleteObject.Call(c[1])
-			delete(bgCache, k)
-		}
+		clearBgCache()
 		bgWall = wall
 	}
 	// ponytail: rects of monitors that went away stay cached until the next wallpaper change

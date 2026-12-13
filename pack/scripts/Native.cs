@@ -161,30 +161,38 @@ namespace Mw4w
         // Saves PNGs for many apps in one process start. Returns count saved.
         public static int Icons(string[] appIds, string[] outFiles, int size)
         {
-            int ok = 0;
-            for (int i = 0; i < appIds.Length; i++)
+            int ok = 0, count = Math.Min(appIds.Length, outFiles.Length);
+            for (int i = 0; i < count; i++)
             {
                 try { if (Icon(appIds[i], outFiles[i], size)) ok++; } catch { }
             }
             return ok;
         }
 
+        static void ReleaseCom(object o)
+        {
+            if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
+        }
+
         static bool Icon(string appId, string outFile, int size)
         {
-            IShellItemImageFactory f;
-            // App IDs from Get-StartApps, or a plain file path (exe of an open window).
-            SHCreateItemFromParsingName(appId.Contains(":\\") ? appId : "shell:AppsFolder\\" + appId, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out f);
-            IntPtr hbm;
-            // SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY
-            if (f.GetImage(new SIZE { cx = size, cy = size }, 0x1 | 0x4, out hbm) != 0) return false;
+            IShellItemImageFactory f = null;
             try
             {
-                using (var src = Image.FromHbitmap(hbm))
-                using (var bmp = WithAlpha(hbm, src.Width, src.Height))
-                    bmp.Save(outFile, ImageFormat.Png);
-                return true;
+                // App IDs from Get-StartApps, or a plain file path (exe of an open window).
+                SHCreateItemFromParsingName(appId.Contains(":\\") ? appId : "shell:AppsFolder\\" + appId, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out f);
+                IntPtr hbm;
+                // SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY
+                if (f.GetImage(new SIZE { cx = size, cy = size }, 0x1 | 0x4, out hbm) != 0) return false;
+                try
+                {
+                    using (var bmp = WithAlpha(hbm))
+                        bmp.Save(outFile, ImageFormat.Png);
+                    return true;
+                }
+                finally { DeleteObject(hbm); }
             }
-            finally { DeleteObject(hbm); }
+            finally { ReleaseCom(f); }
         }
 
         [DllImport("gdi32.dll")]
@@ -194,11 +202,12 @@ namespace Mw4w
         struct BITMAP { public int bmType, bmWidth, bmHeight, bmWidthBytes; public ushort bmPlanes, bmBitsPixel; public IntPtr bmBits; }
 
         // Image.FromHbitmap drops alpha; read the 32bpp DIB bits directly.
-        static Bitmap WithAlpha(IntPtr hbm, int w, int h)
+        static Bitmap WithAlpha(IntPtr hbm)
         {
             var bm = new BITMAP();
             GetObject(hbm, Marshal.SizeOf(bm), ref bm);
-            if (bm.bmBitsPixel != 32 || bm.bmBits == IntPtr.Zero) return Image.FromHbitmap(hbm);
+            int w = bm.bmWidth, h = Math.Abs(bm.bmHeight);
+            if (bm.bmBitsPixel != 32 || bm.bmBits == IntPtr.Zero || w <= 0 || h <= 0) return Image.FromHbitmap(hbm);
             var outBmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
             var data = outBmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
             var row = new byte[bm.bmWidthBytes];
@@ -216,52 +225,72 @@ namespace Mw4w
     // device (what the volume mixer shows), like MediaControll's PipeWire stream volume.
     public static class Audio
     {
+        static void ReleaseCom(object o)
+        {
+            if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
+        }
+
+        static string ProcessNameOf(uint pid, out string exePath)
+        {
+            exePath = "";
+            using (var p = System.Diagnostics.Process.GetProcessById((int)pid))
+            {
+                string name = p.ProcessName;
+                try { using (var mod = p.MainModule) exePath = mod.FileName; } catch { }
+                return name;
+            }
+        }
+
+        static IAudioSessionEnumerator SessionList(out IMMDeviceEnumerator en, out IMMDevice dev, out object mgr)
+        {
+            en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            dev = null; mgr = null;
+            if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0) return null; // eRender, eMultimedia
+            var iid = typeof(IAudioSessionManager2).GUID;
+            if (dev.Activate(ref iid, 0x17, IntPtr.Zero, out mgr) != 0) return null; // CLSCTX_ALL
+            IAudioSessionEnumerator list;
+            return ((IAudioSessionManager2)mgr).GetSessionEnumerator(out list) == 0 ? list : null;
+        }
+
         // Volume 0..100 of the first session whose process name is in procs (no .exe);
         // set >= 0 sets every matching session first. -1: the app has no audio session.
         public static int AppVolume(string[] procs, int set)
         {
-            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            IMMDevice dev;
-            if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0) return -1; // eRender, eMultimedia
-            object o;
-            var iid = typeof(IAudioSessionManager2).GUID;
-            if (dev.Activate(ref iid, 0x17, IntPtr.Zero, out o) != 0) return -1; // CLSCTX_ALL
-            IAudioSessionEnumerator list;
-            if (((IAudioSessionManager2)o).GetSessionEnumerator(out list) != 0) return -1;
-            int n;
-            list.GetCount(out n);
-            int result = -1;
-            var ctx = Guid.Empty;
-            for (int i = 0; i < n; i++)
+            IMMDeviceEnumerator en = null; IMMDevice dev = null; object mgr = null; IAudioSessionEnumerator list = null;
+            try
             {
-                IAudioSessionControl2 s;
-                if (list.GetSession(i, out s) != 0) continue;
-                uint pid;
-                s.GetProcessId(out pid);
-                if (pid == 0) continue; // system sounds
-                string name;
-                try { name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; }
-                catch { continue; }
-                if (Array.FindIndex(procs, p => string.Equals(p, name, StringComparison.OrdinalIgnoreCase)) < 0) continue;
-                var v = (ISimpleAudioVolume)s;
-                if (set >= 0) v.SetMasterVolume(Math.Min(100, set) / 100f, ref ctx);
-                float f;
-                v.GetMasterVolume(out f);
-                if (result < 0) result = (int)Math.Round(f * 100);
+                list = SessionList(out en, out dev, out mgr);
+                if (list == null) return -1;
+                int n;
+                list.GetCount(out n);
+                int result = -1;
+                var ctx = Guid.Empty;
+                for (int i = 0; i < n; i++)
+                {
+                    IAudioSessionControl2 s;
+                    if (list.GetSession(i, out s) != 0) continue;
+                    try
+                    {
+                        int state;
+                        uint pid;
+                        s.GetState(out state);
+                        s.GetProcessId(out pid);
+                        if (state == 2 || pid == 0) continue; // expired, system sounds
+                        string name, unused;
+                        try { name = ProcessNameOf(pid, out unused); }
+                        catch { continue; }
+                        if (Array.FindIndex(procs, p => string.Equals(p, name, StringComparison.OrdinalIgnoreCase)) < 0) continue;
+                        var v = (ISimpleAudioVolume)s;
+                        if (set >= 0) v.SetMasterVolume(Math.Min(100, set) / 100f, ref ctx);
+                        float f;
+                        v.GetMasterVolume(out f);
+                        if (result < 0) result = (int)Math.Round(f * 100);
+                    }
+                    finally { ReleaseCom(s); }
+                }
+                return result;
             }
-            return result;
-        }
-
-        static IAudioSessionEnumerator SessionList()
-        {
-            var en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            IMMDevice dev;
-            if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0) return null;
-            object o;
-            var iid = typeof(IAudioSessionManager2).GUID;
-            if (dev.Activate(ref iid, 0x17, IntPtr.Zero, out o) != 0) return null;
-            IAudioSessionEnumerator list;
-            return ((IAudioSessionManager2)o).GetSessionEnumerator(out list) == 0 ? list : null;
+            finally { ReleaseCom(list); ReleaseCom(mgr); ReleaseCom(dev); ReleaseCom(en); }
         }
 
         // The volume mixer for the quick panel: one "process<TAB>volume<TAB>muted<TAB>exe path" per app
@@ -270,67 +299,89 @@ namespace Mw4w
         {
             var rows = new System.Collections.Generic.List<string>();
             var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var list = SessionList();
-            if (list == null) return rows.ToArray();
-            int n;
-            list.GetCount(out n);
-            for (int i = 0; i < n; i++)
+            IMMDeviceEnumerator en = null; IMMDevice dev = null; object mgr = null; IAudioSessionEnumerator list = null;
+            try
             {
-                IAudioSessionControl2 s;
-                if (list.GetSession(i, out s) != 0) continue;
-                int state;
-                uint pid;
-                s.GetState(out state);
-                s.GetProcessId(out pid);
-                if (state == 2 || pid == 0) continue; // expired, system sounds
-                string name, path = "";
-                try
+                list = SessionList(out en, out dev, out mgr);
+                if (list == null) return rows.ToArray();
+                int n;
+                list.GetCount(out n);
+                for (int i = 0; i < n; i++)
                 {
-                    var p = System.Diagnostics.Process.GetProcessById((int)pid);
-                    name = p.ProcessName;
-                    try { path = p.MainModule.FileName; } catch { }
+                    IAudioSessionControl2 s;
+                    if (list.GetSession(i, out s) != 0) continue;
+                    try
+                    {
+                        int state;
+                        uint pid;
+                        s.GetState(out state);
+                        s.GetProcessId(out pid);
+                        if (state == 2 || pid == 0) continue; // expired, system sounds
+                        string name, path;
+                        try { name = ProcessNameOf(pid, out path); }
+                        catch { continue; }
+                        if (!seen.Add(name)) continue;
+                        var v = (ISimpleAudioVolume)s;
+                        float f;
+                        bool m;
+                        v.GetMasterVolume(out f);
+                        v.GetMute(out m);
+                        rows.Add(name + "\t" + (int)Math.Round(f * 100) + "\t" + (m ? 1 : 0) + "\t" + path);
+                    }
+                    finally { ReleaseCom(s); }
                 }
-                catch { continue; }
-                if (!seen.Add(name)) continue;
-                var v = (ISimpleAudioVolume)s;
-                float f;
-                bool m;
-                v.GetMasterVolume(out f);
-                v.GetMute(out m);
-                rows.Add(name + "\t" + (int)Math.Round(f * 100) + "\t" + (m ? 1 : 0) + "\t" + path);
+                return rows.ToArray();
             }
-            return rows.ToArray();
+            finally { ReleaseCom(list); ReleaseCom(mgr); ReleaseCom(dev); ReleaseCom(en); }
         }
 
         // Sets every session of process `name`: volume 0..100 and/or mute 0/1 (-1 = leave as is).
         public static void SetApp(string name, int volume, int mute)
         {
-            var list = SessionList();
-            if (list == null) return;
-            int n;
-            list.GetCount(out n);
-            var ctx = Guid.Empty;
-            for (int i = 0; i < n; i++)
+            IMMDeviceEnumerator en = null; IMMDevice dev = null; object mgr = null; IAudioSessionEnumerator list = null;
+            try
             {
-                IAudioSessionControl2 s;
-                if (list.GetSession(i, out s) != 0) continue;
-                uint pid;
-                s.GetProcessId(out pid);
-                if (pid == 0) continue;
-                try { if (!string.Equals(System.Diagnostics.Process.GetProcessById((int)pid).ProcessName, name, StringComparison.OrdinalIgnoreCase)) continue; }
-                catch { continue; }
-                var v = (ISimpleAudioVolume)s;
-                if (volume >= 0) v.SetMasterVolume(Math.Min(100, volume) / 100f, ref ctx);
-                if (mute >= 0) v.SetMute(mute == 1, ref ctx);
+                list = SessionList(out en, out dev, out mgr);
+                if (list == null) return;
+                int n;
+                list.GetCount(out n);
+                var ctx = Guid.Empty;
+                for (int i = 0; i < n; i++)
+                {
+                    IAudioSessionControl2 s;
+                    if (list.GetSession(i, out s) != 0) continue;
+                    try
+                    {
+                        int state;
+                        uint pid;
+                        s.GetState(out state);
+                        s.GetProcessId(out pid);
+                        if (state == 2 || pid == 0) continue;
+                        string proc, unused;
+                        try { proc = ProcessNameOf(pid, out unused); }
+                        catch { continue; }
+                        if (!string.Equals(proc, name, StringComparison.OrdinalIgnoreCase)) continue;
+                        var v = (ISimpleAudioVolume)s;
+                        if (volume >= 0) v.SetMasterVolume(Math.Min(100, volume) / 100f, ref ctx);
+                        if (mute >= 0) v.SetMute(mute == 1, ref ctx);
+                    }
+                    finally { ReleaseCom(s); }
+                }
             }
+            finally { ReleaseCom(list); ReleaseCom(mgr); ReleaseCom(dev); ReleaseCom(en); }
         }
 
         // Default output/input device (an MMDevice id, as Zebar's deviceId) for all three roles,
         // with the undocumented IPolicyConfig that the Sound settings page uses.
         public static void SetDefault(string id)
         {
-            var pc = (IPolicyConfig)new PolicyConfigClient();
-            for (int role = 0; role < 3; role++) pc.SetDefaultEndpoint(id, role);
+            IPolicyConfig pc = null;
+            try
+            {
+                pc = (IPolicyConfig)new PolicyConfigClient();
+                for (int role = 0; role < 3; role++) pc.SetDefaultEndpoint(id, role);
+            }
+            finally { ReleaseCom(pc); }
         }
     }
 
@@ -512,22 +563,22 @@ namespace Mw4w
             var h = new HEADER(); h.type = type; h.size = Marshal.SizeOf(t); h.adapter = adapter; h.id = id; return h;
         }
 
-        // the active path showing GDI device `device` (\\.\DISPLAY1)
-        static bool PathOf(string device, out PATH_INFO path)
+        // active paths indexed by GDI device name (\\.\DISPLAY1)
+        static Dictionary<string, PATH_INFO> ActivePaths()
         {
-            path = new PATH_INFO();
+            var map = new Dictionary<string, PATH_INFO>(StringComparer.OrdinalIgnoreCase);
             uint np, nm;
-            if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0) return false; // QDC_ONLY_ACTIVE_PATHS
+            if (GetDisplayConfigBufferSizes(2, out np, out nm) != 0) return map; // QDC_ONLY_ACTIVE_PATHS
             var paths = new PATH_INFO[np];
             var modes = new MODE_INFO[nm];
-            if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return false;
+            if (QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero) != 0) return map;
             for (int i = 0; i < np; i++)
             {
                 var s = new SOURCE_NAME();
                 s.h = Header(1, typeof(SOURCE_NAME), paths[i].srcAdapter, paths[i].srcId);
-                if (DisplayConfigGetDeviceInfo(ref s) == 0 && s.gdi == device) { path = paths[i]; return true; }
+                if (DisplayConfigGetDeviceInfo(ref s) == 0 && !string.IsNullOrEmpty(s.gdi)) map[s.gdi] = paths[i];
             }
-            return false;
+            return map;
         }
 
         // recommended scale index, current index, highest index
@@ -536,13 +587,16 @@ namespace Mw4w
             var d = new DPI_GET();
             d.h = Header(-3, typeof(DPI_GET), p.srcAdapter, p.srcId);
             if (DisplayConfigGetDeviceInfo(ref d) != 0) return null;
-            int rec = -d.min;
-            return new[] { rec, Math.Min(rec + d.cur, ScaleSteps.Length - 1), Math.Min(rec + d.max, ScaleSteps.Length - 1) };
+            int rec = Math.Max(0, Math.Min(-d.min, ScaleSteps.Length - 1));
+            int cur = Math.Max(0, Math.Min(rec + d.cur, ScaleSteps.Length - 1));
+            int maxIdx = Math.Max(0, Math.Min(rec + d.max, ScaleSteps.Length - 1));
+            return new[] { rec, cur, maxIdx };
         }
 
         public static Display[] List()
         {
             var list = new List<Display>();
+            var paths = ActivePaths();
             var dd = new DISPLAY_DEVICE();
             dd.cb = Marshal.SizeOf(dd);
             for (uint i = 0; EnumDisplayDevices(null, i, ref dd, 0); i++, dd.cb = Marshal.SizeOf(dd))
@@ -571,7 +625,7 @@ namespace Mw4w
                 all.Sort((a, b) => a[0] * a[1] != b[0] * b[1] ? b[0] * b[1] - a[0] * a[1] : b[2] - a[2]);
                 d.Modes = all.ConvertAll(a => a[0] + "x" + a[1] + "@" + a[2]).ToArray();
                 PATH_INFO p;
-                if (PathOf(dd.DeviceName, out p))
+                if (paths.TryGetValue(dd.DeviceName, out p))
                 {
                     var t = new TARGET_NAME();
                     t.h = Header(2, typeof(TARGET_NAME), p.tgtAdapter, p.tgtId);
@@ -596,7 +650,7 @@ namespace Mw4w
         public static int Stage(string device, int w, int h, int hz, int x, int y, int orientation, bool primary)
         {
             var dm = NewMode();
-            EnumDisplaySettingsEx(device, -1, ref dm, 0);
+            if (!EnumDisplaySettingsEx(device, -1, ref dm, 0)) return -1;
             bool turned = (orientation & 1) != 0;
             dm.dmPelsWidth = turned ? h : w;
             dm.dmPelsHeight = turned ? w : h;
@@ -615,7 +669,7 @@ namespace Mw4w
         {
             PATH_INFO p;
             int idx = Array.IndexOf(ScaleSteps, percent);
-            if (idx < 0 || !PathOf(device, out p)) return -1;
+            if (idx < 0 || !ActivePaths().TryGetValue(device, out p)) return -1;
             var dpi = DpiOf(p);
             if (dpi == null) return -1;
             var s = new DPI_SET();

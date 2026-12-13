@@ -137,7 +137,9 @@ func (a *App) preview(path string) (*preview, error) {
 		switch {
 		case p.Kind == "markdown":
 			p.Text = s
-			p.Html, p.Lang = highlight(p.Name, s)
+			if len(s) <= highlightMax {
+				p.Html, p.Lang = highlight(p.Name, s)
+			}
 		case ext == "csv" || ext == "tsv":
 			p.Kind = "csv"
 			p.Text = s
@@ -199,6 +201,7 @@ func listArchive(path string) ([]arcEntry, int, error) {
 			if err != nil {
 				return nil, 0, err
 			}
+			defer gz.Close()
 			r = gz
 		} else if strings.Contains(ext, ".tbz") || strings.HasSuffix(ext, "bz2") {
 			r = bzip2.NewReader(f)

@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/image/font"
@@ -37,7 +38,32 @@ type donutLook struct {
 	primary, onPrimary, surface, surface2, text, dim, err color.NRGBA
 }
 
-var lookOnce = sync.OnceValue(func() donutLook { return loadLook(packDir()) })
+var lookCache struct {
+	mu    sync.Mutex
+	look  donutLook
+	mtime int64
+	read  int64
+}
+
+func currentLook() donutLook {
+	now := time.Now().Unix()
+	lookCache.mu.Lock()
+	defer lookCache.mu.Unlock()
+	if lookCache.read > 0 && now-lookCache.read < 2 {
+		return lookCache.look
+	}
+	dir := packDir()
+	var mt int64
+	if fi, err := os.Stat(filepath.Join(dir, "colors.css")); err == nil {
+		mt = fi.ModTime().UnixNano()
+	}
+	if lookCache.read == 0 || mt != lookCache.mtime {
+		lookCache.look = loadLook(dir)
+		lookCache.mtime = mt
+	}
+	lookCache.read = now
+	return lookCache.look
+}
 
 // loadLook reads MW4W's palette (colors.css in the pack folder), else a neutral dark one.
 func loadLook(packDir string) donutLook {
@@ -149,7 +175,7 @@ func drawDonut(v donutView, scale float64) *image.RGBA {
 		disc(img, c, c, R, color.NRGBA{0, 0, 0, 1})
 		return img
 	}
-	l := lookOnce()
+	l := currentLook()
 	fade := func(col color.NRGBA, a float64) color.NRGBA {
 		col.A = uint8(float64(col.A) * a * v.alpha)
 		return col

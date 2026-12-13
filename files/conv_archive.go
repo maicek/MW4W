@@ -137,6 +137,7 @@ func extractAny(ctx context.Context, src, out string) error {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
+	left := int64(maxArchiveBytes)
 	put := func(name string, dir bool, mod time.Time, open func() (io.ReadCloser, error)) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -158,7 +159,7 @@ func extractAny(ctx context.Context, src, out string) error {
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(w, rc)
+		err = copyBounded(w, rc, &left)
 		if cerr := w.Close(); err == nil {
 			err = cerr
 		}

@@ -137,7 +137,9 @@
 
       watchState(st => {
         busy.classList.remove('on'); // a new stamp: the wallpaper command is done
+        const prev = current;
         current = st.wallpaper ?? '';
+        if (!prev && current && list.length) sel = Math.max(0, list.findIndex(w => w.path === current));
         document.getElementById('auto').classList.toggle('on', !!st.autoPid);
         render();
       });
@@ -162,13 +164,17 @@
       list = await json('cache/wallpapers.json', []);
       sel = Math.max(0, list.findIndex(w => w.path === current));
       render();
-      // new files in the folder: thumbnails in the background on every show
-      const refresh = () =>
+      // new files in the folder: thumbnails in the background when shown (throttled to avoid spawning PowerShell on every focus)
+      let lastThumbs = 0;
+      const refresh = () => {
+        if (Date.now() - lastThumbs < 10000) return;
+        lastThumbs = Date.now();
         mw4w('thumbs').then(async () => {
           list = await json('cache/wallpapers.json', []);
           render();
         });
-      addEventListener('focus', refresh);
+      };
+      document.addEventListener('visibilitychange', () => !document.hidden && refresh());
       if (!preloaded) refresh(); // startup makes the thumbnails already
 
       grid.addEventListener('click', e => {
@@ -178,7 +184,7 @@
       document.getElementById('random').onclick = () => apply('random');
       document.getElementById('auto').onclick = () => send('wallpaper-auto');
       // cmd expands %USERPROFILE% etc.
-      document.getElementById('folder').onclick = () => mw4w('run', b64(`explorer "${s.wallpaperDir}"`));
+      document.getElementById('folder').onclick = () => send('run', b64(`explorer "${s.wallpaperDir}"`));
 
       addEventListener('keydown', e => {
         const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 4, ArrowUp: -4 }[e.key];

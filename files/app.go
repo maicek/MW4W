@@ -301,7 +301,7 @@ func (a *App) apiIndex(r *http.Request) (any, error) {
 	return map[string]any{
 		"files": a.ix.nFiles.Load(), "dirs": a.ix.nDirs.Load(), "scanning": a.ix.busy.Load() > 0,
 		"pending": a.ix.pending.Load(), "lastScan": a.ix.lastRun.Load(), "roots": a.ix.cfg.Roots,
-		"watching": watching, "content": a.ix.cfg.Content,
+		"watching": watching.Load(), "content": a.ix.cfg.Content,
 	}, nil
 }
 
@@ -355,7 +355,7 @@ func (a *App) apiList(r *http.Request) (any, error) {
 		if e.link {
 			fl |= 4
 		}
-		if stars[e.name] {
+		if stars[e.name] || (caseInsensitive && stars[strings.ToLower(e.name)]) {
 			fl |= 8
 		}
 		b = append(b, '[')
@@ -399,9 +399,15 @@ func (a *App) apiCounts(r *http.Request) (any, error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
+	ctx := r.Context()
 	for _, p := range req.Paths {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return nil, ctx.Err()
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(p string) {
 			defer func() { <-sem; wg.Done() }()
 			n := -1
@@ -487,7 +493,11 @@ func (a *App) apiStarred(r *http.Request) (any, error) {
 // restar moves the stars of old and everything under it to new.
 func (a *App) restar(old, new string) {
 	n := utf8.RuneCountInString(old) + 1 // SQLite substr counts characters
-	a.ix.w.Exec(`UPDATE stars SET path = ? || substr(path, ?) WHERE path = ? OR substr(path, 1, ?) = ?`,
+	op := `= ?`
+	if caseInsensitive {
+		op = `= ? COLLATE NOCASE`
+	}
+	a.ix.w.Exec(`UPDATE OR REPLACE stars SET path = ? || substr(path, ?) WHERE path `+op+` OR substr(path, 1, ?) `+op,
 		new, n, old, n, old+string(filepath.Separator))
 }
 
@@ -505,7 +515,11 @@ func (a *App) starsIn(dir string) map[string]bool {
 	if strings.HasSuffix(dir, string(filepath.Separator)) {
 		pre = dir
 	}
-	rows, err := a.ix.r.Query(`SELECT path FROM stars WHERE substr(path, 1, ?) = ?`, utf8.RuneCountInString(pre), pre)
+	q := `SELECT path FROM stars WHERE substr(path, 1, ?) = ?`
+	if caseInsensitive {
+		q += ` COLLATE NOCASE`
+	}
+	rows, err := a.ix.r.Query(q, utf8.RuneCountInString(pre), pre)
 	if err != nil {
 		return out
 	}
@@ -513,9 +527,14 @@ func (a *App) starsIn(dir string) map[string]bool {
 	for rows.Next() {
 		var p string
 		rows.Scan(&p)
-		if rest := p[len(pre):]; !strings.ContainsRune(rest, filepath.Separator) {
-			out[rest] = true
+		if !samePath(filepath.Dir(p), dir) {
+			continue
 		}
+		name := filepath.Base(p)
+		if caseInsensitive {
+			name = strings.ToLower(name)
+		}
+		out[name] = true
 	}
 	return out
 }
@@ -640,7 +659,7 @@ func (a *App) apiOp(r *http.Request) (any, error) {
 			return nil, err
 		}
 		np := filepath.Join(filepath.Dir(p), o.Name)
-		if np != p && !strings.EqualFold(np, p) {
+		if np != p && (!caseInsensitive || !strings.EqualFold(np, p)) {
 			if _, err := os.Lstat(np); err == nil {
 				return nil, fmt.Errorf("“%s” already exists", o.Name)
 			}
@@ -818,12 +837,27 @@ func (a *App) terminal(dir string) error {
 		c = exec.Command(term, "start", "--cwd", dir)
 	default:
 		c = exec.Command(term)
+		ownConsole(c)
 	}
 	c.Dir = dir
 	return c.Start()
 }
 
 // ---------------------------------------------------------------- zip
+
+const maxArchiveBytes int64 = 8 << 30 // 8 GiB total extracted data limit per archive
+
+func copyBounded(dst io.Writer, src io.Reader, left *int64) error {
+	if *left <= 0 {
+		return fmt.Errorf("archive extraction limit exceeded")
+	}
+	n, err := io.Copy(dst, io.LimitReader(src, *left+1))
+	*left -= n
+	if err == nil && *left < 0 {
+		return fmt.Errorf("archive extraction limit exceeded")
+	}
+	return err
+}
 
 func extractZip(src, dest string) (any, error) {
 	z, err := zip.OpenReader(src)
@@ -836,9 +870,10 @@ func extractZip(src, dest string) (any, error) {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return nil, err
 	}
+	left := maxArchiveBytes
 	for _, f := range z.File {
 		p := filepath.Join(out, filepath.FromSlash(f.Name))
-		if !under(p, out) { // zip-slip
+		if !under(p, out) || p == out { // zip-slip
 			continue
 		}
 		if f.FileInfo().IsDir() {
@@ -855,9 +890,11 @@ func extractZip(src, dest string) (any, error) {
 			rc.Close()
 			return nil, err
 		}
-		_, err = io.Copy(w, rc)
+		err = copyBounded(w, rc, &left)
 		rc.Close()
-		w.Close()
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
 		if err != nil {
 			return nil, err
 		}

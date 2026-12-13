@@ -128,8 +128,11 @@ func decodeWAV(r io.Reader) (*pcm, error) {
 		id, n := string(ch[:4]), binary.LittleEndian.Uint32(ch[4:])
 		switch id {
 		case "fmt ":
+			if n < 16 || n > 1<<20 {
+				return nil, errors.New("broken WAV header")
+			}
 			b := make([]byte, n)
-			if _, err := io.ReadFull(r, b); err != nil || n < 16 {
+			if _, err := io.ReadFull(r, b); err != nil {
 				return nil, errors.New("broken WAV header")
 			}
 			format, channels, rate, bits = binary.LittleEndian.Uint16(b), binary.LittleEndian.Uint16(b[2:]), binary.LittleEndian.Uint32(b[4:]), binary.LittleEndian.Uint16(b[14:])
@@ -137,7 +140,7 @@ func decodeWAV(r io.Reader) (*pcm, error) {
 				format = binary.LittleEndian.Uint16(b[24:])
 			}
 		case "data":
-			if channels == 0 {
+			if channels == 0 || rate == 0 {
 				return nil, errors.New("broken WAV header")
 			}
 			b, err := io.ReadAll(io.LimitReader(r, int64(n)))
@@ -255,7 +258,13 @@ func encodeMP3(w io.Writer, a *pcm) error {
 }
 
 func resample(a *pcm, rate int) *pcm {
+	if a.channels <= 0 || a.rate <= 0 || rate <= 0 {
+		return a
+	}
 	frames := len(a.data) / a.channels
+	if frames == 0 {
+		return &pcm{rate: rate, channels: a.channels}
+	}
 	n := int(int64(frames) * int64(rate) / int64(a.rate))
 	out := &pcm{rate: rate, channels: a.channels, data: make([]int16, n*a.channels)}
 	for i := 0; i < n; i++ {

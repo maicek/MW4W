@@ -7,15 +7,19 @@ package main
 // means a full rescan.
 
 import (
+	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-var watching = false
+const errorNotifyEnumOverflow = windows.Errno(1022) // ERROR_NOTIFY_ENUM_OVERFLOW
+
+var watching atomic.Bool
 
 func watchRoots(roots []string, changed func([]string), overflow func()) {
 	var mu sync.Mutex
@@ -32,7 +36,7 @@ func watchRoots(roots []string, changed func([]string), overflow func()) {
 		if err != nil {
 			continue
 		}
-		watching = true
+		watching.Store(true)
 		go func() {
 			defer windows.CloseHandle(h)
 			buf := make([]byte, 64<<10)
@@ -41,6 +45,10 @@ func watchRoots(roots []string, changed func([]string), overflow func()) {
 			for {
 				var n uint32
 				if err := windows.ReadDirectoryChanges(h, &buf[0], uint32(len(buf)), true, mask, &n, nil, 0); err != nil {
+					if errors.Is(err, errorNotifyEnumOverflow) {
+						overflow()
+						continue
+					}
 					return
 				}
 				if n == 0 {
@@ -61,7 +69,7 @@ func watchRoots(roots []string, changed func([]string), overflow func()) {
 			}
 		}()
 	}
-	if !watching {
+	if !watching.Load() {
 		return
 	}
 	for range time.Tick(700 * time.Millisecond) {

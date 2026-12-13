@@ -90,12 +90,14 @@ func keepGlaze(exe string) {
 			verb, _ := windows.UTF16PtrFromString("open")
 			p, _ := windows.UTF16PtrFromString(exe)
 			dir, _ := windows.UTF16PtrFromString(filepath.Dir(exe))
-			shellExecute.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(dir)), 1)
-			for i := 0; i < 30 && !running("glazewm.exe"); i++ {
-				time.Sleep(500 * time.Millisecond)
-			}
-			if running("glazewm.exe") {
-				continue // the running branch waits for it
+			r, _, _ := shellExecute.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(p)), 0, uintptr(unsafe.Pointer(dir)), 1)
+			if r > 32 {
+				for i := 0; i < 30 && !running("glazewm.exe"); i++ {
+					time.Sleep(500 * time.Millisecond)
+				}
+				if running("glazewm.exe") {
+					continue // the running branch waits for it
+				}
 			}
 		}
 		now := time.Now()
@@ -121,10 +123,13 @@ func rescue() {
 	defer k.Close()
 	old, _, _ := k.GetStringValue("Shell")
 	k.SetStringValue("Shell", "explorer.exe")
-	exec.Command(filepath.Join(os.Getenv("WINDIR"), "explorer.exe")).Start()
-	time.Sleep(8 * time.Second)
+	if err := exec.Command(filepath.Join(os.Getenv("WINDIR"), "explorer.exe")).Start(); err == nil {
+		time.Sleep(8 * time.Second)
+	}
 	if old != "" {
 		k.SetStringValue("Shell", old)
+	} else {
+		k.DeleteValue("Shell")
 	}
 }
 
@@ -230,7 +235,10 @@ func start(cmdline string) {
 	}
 	si := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
 	var pi windows.ProcessInformation
-	home, _ := windows.UTF16PtrFromString(os.Getenv("USERPROFILE"))
+	var home *uint16
+	if up := os.Getenv("USERPROFILE"); up != "" {
+		home, _ = windows.UTF16PtrFromString(up)
+	}
 	if windows.CreateProcess(nil, line, nil, nil, false, 0, nil, home, si, &pi) == nil {
 		windows.CloseHandle(pi.Process)
 		windows.CloseHandle(pi.Thread)

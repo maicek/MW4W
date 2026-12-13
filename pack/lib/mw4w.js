@@ -16,7 +16,11 @@ export function mw4w(cmd, arg) {
   return zebar.shellExec('powershell', args);
 }
 
-export const b64 = s => btoa(String.fromCharCode(...new TextEncoder().encode(s)));
+export const b64 = s => {
+  let bin = '';
+  for (const b of new TextEncoder().encode(s)) bin += String.fromCharCode(b);
+  return btoa(bin);
+};
 
 /** Opens a URI / ms-settings: page / folder. */
 export const open = target => zebar.shellExec('explorer', [target]);
@@ -38,8 +42,12 @@ async function glazeOut() {
 /**
  * mw4w.ps1 <cmd> [arg] in winmask's warm PowerShell: ~50ms instead of ~1.5s, but
  * fire-and-forget. Commands that save state change its stamp when done (watchState).
+ * Falls back to mw4w() if packDir has spaces (GlazeWM shell-exec misparses quotes/spaces).
  */
-export const send = (cmd, arg = '') => glaze(`shell-exec ${packDir}\\bin\\winmask.exe --mw4w ${cmd} ${arg}`.trim());
+export const send = (cmd, arg = '') =>
+  packDir.includes(' ')
+    ? mw4w(cmd, arg)
+    : glaze(`shell-exec ${packDir}\\bin\\winmask.exe --mw4w ${cmd} ${arg}`.trim());
 
 // Popups are started hidden at Zebar startup (preset "preload") and only shown
 // and hidden afterwards: a new WebView2 window takes ~0.7s, showing one ~15ms.
@@ -101,6 +109,20 @@ export function watchState(cb) {
   document.addEventListener('visibilitychange', () => !document.hidden && tick());
 }
 
+/** Hides a preloaded popup at Zebar startup without stalling 5s after a hidden reload. */
+export async function initPreload(win) {
+  if (!preloaded) return;
+  if (sessionStorage.getItem('mw4w.preloaded') === '1') {
+    await hideWin(win);
+    document.documentElement.classList.remove('preload');
+    return;
+  }
+  for (let i = 0; i < 100; i++, await new Promise(r => setTimeout(r, 50))) if (await win.isVisible()) break;
+  await hideWin(win);
+  sessionStorage.setItem('mw4w.preloaded', '1');
+  document.documentElement.classList.remove('preload');
+}
+
 /**
  * Popups hide on Escape and when they lose focus, like rofi. Returns close();
  * onHide resets the page for its next show. Focus comes from winmask.
@@ -111,12 +133,7 @@ export function popup({ blur = true, onHide } = {}) {
   const hide = () => hideWin(win);
   // Zebar shows the window a while after it starts the page: wait for that, hide
   // it, then let the page paint (the head script keeps it invisible until then)
-  if (preloaded)
-    (async () => {
-      for (let i = 0; i < 100; i++, await new Promise(r => setTimeout(r, 50))) if (await win.isVisible()) break;
-      await hideWin(win);
-      document.documentElement.classList.remove('preload');
-    })();
+  initPreload(win);
   const close = async () => {
     // read before hiding: Windows hands the foreground to whatever is next in z-order (the bar, or
     // a window on another monitor, which GlazeWM then focuses): give it back to what had it
