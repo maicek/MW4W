@@ -859,12 +859,7 @@ func (a *App) terminal(dir string) error {
 	case "powershell", "pwsh":
 		c = consoleCmd(term, "-NoExit")
 	default:
-<<<<<<< HEAD
-		c = exec.Command(term)
-		ownConsole(c)
-=======
 		c = consoleCmd(term)
->>>>>>> 635a72ec409ba0c9d1a5116b810223b8f6b5c9d2
 	}
 	c.Dir = dir
 	return c.Start()

@@ -39,13 +39,9 @@ CREATE TABLE IF NOT EXISTS files(
   id INTEGER PRIMARY KEY, parent INT NOT NULL, name TEXT NOT NULL, ext TEXT NOT NULL,
   isdir INT NOT NULL, hidden INT NOT NULL, size INT NOT NULL, mtime INT NOT NULL, UNIQUE(parent, name));
 CREATE INDEX IF NOT EXISTS files_mtime ON files(mtime);
-<<<<<<< HEAD
 CREATE INDEX IF NOT EXISTS files_ext ON files(isdir, ext);
-CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(name, content='files', content_rowid='id', tokenize='trigram');
-=======
 CREATE VIEW IF NOT EXISTS fnames AS SELECT id, fold(name) AS name FROM files;
 CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(name, content='fnames', content_rowid='id', tokenize='trigram');
->>>>>>> 635a72ec409ba0c9d1a5116b810223b8f6b5c9d2
 DROP TRIGGER IF EXISTS files_ai;
 CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
   INSERT INTO names(names, rowid, name) VALUES ('delete', old.id, fold(old.name));
