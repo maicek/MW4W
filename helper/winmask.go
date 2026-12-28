@@ -47,6 +47,7 @@ const (
 	vkRWin         = 0x5C
 	vkMask         = 0xE8
 	vkTab          = 0x09
+	vkRCtrl        = 0xA3
 	llkhfAltDown   = 0x20
 	inputKeyboard  = 1
 	keyeventfKeyUp = 0x2
@@ -158,7 +159,7 @@ func mask() {
 func superDown() bool {
 	held := func(k uintptr) bool { r, _, _ := keyState.Call(k); return r&0x8000 != 0 }
 	if winDown && !held(vkLWin) && !held(vkRWin) {
-		winDown, winNative = false, false
+		winDown, winNative, wsHeld = false, false, 0
 	}
 	return winDown
 }
@@ -185,6 +186,10 @@ func hook(code int, wparam uintptr, lparam uintptr) uintptr {
 				mask()
 			}
 			winDown, winNative = false, false
+		case k.vkCode == vkRCtrl && winDown:
+			// SUPER+Right CTRL: eat the CTRL and skip the mask, so Windows sees a lone Win tap and opens Start
+			winNative = true
+			return 1
 		case k.vkCode == vkTab && down && k.flags&llkhfAltDown != 0 && !winDown:
 			return 1 // ALT+Tab does nothing, like on Hyprland
 		case !isWin && (down || up) && workspaceKey(k.vkCode, down):

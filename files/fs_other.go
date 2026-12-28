@@ -38,6 +38,8 @@ func attachConsole() {}
 
 func setDonutKey(string) {}
 
+func donutOpen([]string) bool { return false }
+
 func singleInstance() bool { return true }
 
 func defaultRoots() []string { return []string{homeDir()} }
