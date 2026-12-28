@@ -345,7 +345,7 @@ window_rules:
         window_title: { regex: '.*? - Peek' }
       - window_title: { equals: 'Command Palette' }
         window_class: { equals: 'WinUIDesktopWin32WindowClass' }
-      - window_process: { regex: 'PowerToys\.PowerLauncher' }
+      - window_process: { regex: 'PowerToys\.(PowerLauncher|ShortcutGuide|QuickAccess)' }
       - window_process: { equals: 'Lively' }
         window_class: { regex: 'HwndWrapper' }
       - window_process: { equals: 'EXCEL' }
